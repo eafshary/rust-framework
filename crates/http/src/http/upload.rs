@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use http::StatusCode;
 use http_body::Body as _;
 use tempfile::TempPath;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::input::{self, InputObject};
 use super::middleware::limits;
@@ -58,7 +58,8 @@ struct Stored {
     client_name: String,
     client_content_type: Option<String>,
     size: u64,
-    detected: Option<infer::Type>,
+    content_type: Option<&'static str>,
+    extension: Option<&'static str>,
 }
 
 impl UploadedFile {
@@ -141,14 +142,14 @@ impl UploadedFile {
     /// document. Plain text isn't a recognized format.
     #[must_use]
     pub fn content_type(&self) -> Option<&str> {
-        self.0.detected.map(|detected| detected.mime_type())
+        self.0.content_type
     }
 
     /// The extension for the file's content, detected from its bytes, such as `png`, whatever name
     /// the user gave the file. Returns `None` when [`content_type`](Self::content_type) does.
     #[must_use]
     pub fn extension(&self) -> Option<&str> {
-        self.0.detected.map(|detected| detected.extension())
+        self.0.extension
     }
 
     /// The file's size, in bytes.
@@ -258,6 +259,12 @@ fn take_decoding_file() -> Option<UploadedFile> {
 }
 
 const SNIFFED: usize = 8192;
+
+// A zip archive ends with a record of 22 bytes and a comment, which has at most 65,535...
+const ZIP_END: u64 = 22 + 65_535;
+
+// Enough for thousands of files, without letting a crafted archive fill the memory...
+const MAX_ZIP_DIRECTORY: u64 = 1024 * 1024;
 
 // Bound headers before `multer` yields the field and we can enforce `LimitBody`...
 const MAX_PART_HEADERS: u64 = 16 * 1024;
@@ -387,13 +394,89 @@ async fn store(
     }
     file.flush().await?;
 
+    let detected = infer::get(&sniffed);
+    let office = match detected.map(|detected| detected.extension()) {
+        Some("zip") => zipped_office(&mut file, size as u64).await?,
+        Some("msi") => compound_office(&mut file, size as u64, &sniffed).await?,
+        _ => None,
+    };
+
     Ok(UploadedFile(Arc::new(Stored {
         path,
         client_name,
         client_content_type,
         size: size as u64,
-        detected: infer::get(&sniffed),
+        content_type: match office {
+            Some(extension) => mime_guess::from_ext(extension).first_raw(),
+            None => detected.map(|detected| detected.mime_type()),
+        },
+        extension: office.or(detected.map(|detected| detected.extension())),
     })))
+}
+
+/// The extension of the Office file in a zip archive, from the directory at the archive's end.
+/// `infer` only looks at the first files, which don't always tell.
+async fn zipped_office(file: &mut tokio::fs::File, size: u64) -> std::io::Result<Option<&'static str>> {
+    let end = read_at(file, size.saturating_sub(ZIP_END), ZIP_END).await?;
+    let Some(record) = end.windows(4).rposition(|bytes| bytes == b"PK\x05\x06") else {
+        return Ok(None);
+    };
+    let (Some(length), Some(start)) = (u32_at(&end, record + 12), u32_at(&end, record + 16)) else {
+        return Ok(None);
+    };
+    let directory = read_at(file, start, length.min(MAX_ZIP_DIRECTORY)).await?;
+
+    // An entry of the directory has 46 bytes before its file's name...
+    let has = |name: &str| {
+        directory
+            .windows(46 + name.len())
+            .any(|entry| entry.starts_with(b"PK\x01\x02") && entry.ends_with(name.as_bytes()))
+    };
+    let extension = [("word/", "docx"), ("xl/", "xlsx"), ("ppt/", "pptx")]
+        .into_iter()
+        .find_map(|(folder, extension)| has(folder).then_some(extension));
+
+    Ok(extension.filter(|_| has("[Content_Types].xml")))
+}
+
+/// The extension of an Office file from before 2007, from the first sector of its directory.
+/// `infer` needs the whole file to tell.
+async fn compound_office(
+    file: &mut tokio::fs::File,
+    size: u64,
+    header: &[u8],
+) -> std::io::Result<Option<&'static str>> {
+    let (Some(shift @ (9 | 12)), Some(sector)) = (header.get(30), u32_at(header, 48)) else {
+        return Ok(None);
+    };
+    // The header takes the space of one sector, and some file systems can't seek far past the end...
+    let start = ((sector + 1) << shift).min(size);
+    let directory = read_at(file, start, 1 << shift).await?;
+    let has_workbook = directory
+        .chunks(128)
+        .any(|entry| entry.starts_with(b"W\0o\0r\0k\0b\0o\0o\0k\0"));
+
+    Ok(match u32_at(&directory, 80) {
+        // The class IDs of Word, Excel, and PowerPoint, such as `00020906-0000-0000-c000-000000000046`...
+        Some(0x0002_0906) => Some("doc"),
+        Some(0x0002_0810 | 0x0002_0820) => Some("xls"),
+        Some(0x6481_8d10) => Some("ppt"),
+        // PhpSpreadsheet writes the class ID of Word 6, but it names the stream as Excel does...
+        _ => has_workbook.then_some("xls"),
+    })
+}
+
+/// Read `length` bytes from `start`, or fewer when the file ends first.
+async fn read_at(file: &mut tokio::fs::File, start: u64, length: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    file.take(length).read_to_end(&mut bytes).await?;
+
+    Ok(bytes)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?).into())
 }
 
 async fn next_chunk(field: &mut multer::Field<'_>, limit: usize) -> Result<Option<Bytes>> {

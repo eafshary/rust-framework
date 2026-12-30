@@ -251,6 +251,11 @@ fn app_with(configure: impl FnOnce(&mut laravel::config::Config) + 'static) -> A
                     })
                     .middleware(LimitUploads::bytes(10_000));
                 route
+                    .post("/describe", async |Valid(form): Valid<AvatarForm>| {
+                        Json(describe(form.avatar.as_ref()))
+                    })
+                    .middleware(LimitUploads::bytes(20_000));
+                route
                     .post("/notes", async |Valid(form): Valid<NoteForm>| {
                         form.note.map_or(0, |note| note.len()).to_string()
                     })
@@ -1082,4 +1087,81 @@ async fn multipart_rejects_oversized_part_headers_field_names_and_empty_parts() 
             .await
             .assert_status(413);
     }
+}
+
+/// A zip archive of files with these names, each 3,000 bytes long.
+fn zip(names: &str) -> Vec<u8> {
+    let (mut files, mut directory) = (Vec::new(), Vec::new());
+    for name in names.split(' ') {
+        let length = (name.len() as u32).to_le_bytes();
+        files.extend([b"PK\x03\x04", &[0; 22][..], &length, name.as_bytes(), &[0; 3000]].concat());
+        directory.extend([b"PK\x01\x02", &[0; 24][..], &length, &[0; 14], name.as_bytes()].concat());
+    }
+    let position = [directory.len() as u32, files.len() as u32].map(u32::to_le_bytes);
+    files.extend([&directory[..], b"PK\x05\x06", &[0; 8], &position.concat(), &[0; 2]].concat());
+
+    files
+}
+
+/// A compound file, the format of Office files before 2007, with this class ID and stream.
+fn compound_file(class: u32, stream: &str) -> Vec<u8> {
+    let mut file = vec![0; 1536];
+    file[..8].copy_from_slice(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+    file[30] = 9; // Sectors have 2^9 bytes...
+    file[48] = 1; // The directory is in the second one after the header...
+    file[1024 + 80..][..4].copy_from_slice(&class.to_le_bytes());
+    let name: Vec<u8> = stream.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    file[1024 + 128..][..name.len()].copy_from_slice(&name);
+
+    file
+}
+
+#[tokio::test]
+async fn office_files_are_told_apart_wherever_their_parts_are() {
+    let app = app();
+    // Its directory would start 16 TB after the header...
+    let mut broken = compound_file(0x0002_0906, "1Table");
+    broken[30] = 12;
+    broken[48..52].fill(0xFF);
+
+    for (file, extension) in [
+        // The fourth file of a long Word document starts after the 8,192 bytes that `infer` gets...
+        (
+            zip("[Content_Types].xml _rels/.rels word/document.xml word/styles.xml"),
+            "docx",
+        ),
+        // PhpSpreadsheet writes `docProps` after the first file of `xl`...
+        (
+            zip("[Content_Types].xml _rels/.rels xl/workbook.xml docProps/app.xml"),
+            "xlsx",
+        ),
+        (
+            zip("_rels/.rels docProps/app.xml ppt/presentation.xml [Content_Types].xml"),
+            "pptx",
+        ),
+        (zip("notes.txt word/list.txt"), "zip"),
+        (zip("[Content_Types].xml backup/word/document.xml"), "zip"),
+        (zip("[Content_Types].xml word/document.xml")[..100].to_vec(), "zip"),
+        (compound_file(0x0002_0906, "1Table"), "doc"),
+        (compound_file(0x0002_0820, "Book"), "xls"),
+        (compound_file(0x6481_8d10, "Pictures"), "ppt"),
+        // PhpSpreadsheet writes the class ID of Word 6...
+        (compound_file(0x0002_0900, "Workbook"), "xls"),
+        (compound_file(0, "VisioDocument"), "msi"),
+        (broken, "msi"),
+    ] {
+        app.post("/describe")
+            .attach("avatar", Attachment::from_data(file, "upload"))
+            .await
+            .assert_ok()
+            .assert_json_path("extension", extension);
+    }
+
+    app.post("/describe")
+        .attach(
+            "avatar",
+            Attachment::from_data(compound_file(0x0002_0906, "1Table"), "cv"),
+        )
+        .await
+        .assert_json_path("content_type", "application/msword");
 }
