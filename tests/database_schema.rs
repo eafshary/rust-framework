@@ -442,8 +442,8 @@ fn dropped(table: &mut Blueprint) {
 #[test]
 fn column_indexes_come_before_the_blueprints_commands() {
     let change = |table: &mut Blueprint| {
-        table.rename_index("users_email_unique", "users_mail_unique");
         table.string("email").unique();
+        table.rename_index("users_email_unique", "users_mail_unique");
     };
     assert_eq!(
         sql(&postgres().schema().alter("users", change)),
@@ -517,10 +517,62 @@ fn sqlite_adds_and_renames_columns_in_place() {
             table.string("nickname").nullable().unique();
         })),
         [
-            "alter table `users` add column `nickname` varchar null",
-            "create unique index `users_nickname_unique` on `users` (`nickname`)",
             "alter table `users` rename column `bio` to `about`",
             "drop index `users_team_id_index`",
+            "alter table `users` add column `nickname` varchar null",
+            "create unique index `users_nickname_unique` on `users` (`nickname`)",
+        ]
+    );
+}
+
+/// Changes that reuse a name after the closure renames or drops what had it.
+fn reused_names(table: &mut Blueprint) {
+    table.drop_primary();
+    table.id();
+    table.rename_column("name", "full_name");
+    table.string("name").nullable();
+    table.drop_unique(["email"]);
+    table.string("email").length(100).unique().change();
+    // An index may come before its column...
+    table.index("rank");
+    table.integer("rank");
+}
+
+#[cfg(feature = "database-postgres")]
+#[test]
+fn changes_after_a_rename_or_a_drop_compile_after_it_for_postgres() {
+    assert_eq!(
+        sql(&postgres().schema().alter("users", reused_names)),
+        [
+            r#"alter table "users" drop constraint "users_pkey""#,
+            r#"alter table "users" add column "id" bigserial not null primary key"#,
+            r#"alter table "users" rename column "name" to "full_name""#,
+            r#"alter table "users" add column "name" varchar(255) null"#,
+            r#"alter table "users" drop constraint "users_email_unique""#,
+            r#"alter table "users" alter column "email" type varchar(100), alter column "email" set not null, alter column "email" drop default"#,
+            r#"alter table "users" add column "rank" integer not null"#,
+            r#"comment on column "users"."email" is null"#,
+            r#"alter table "users" add constraint "users_email_unique" unique ("email")"#,
+            r#"create index "users_rank_index" on "users" ("rank")"#,
+        ]
+    );
+}
+
+#[cfg(feature = "database-mysql")]
+#[test]
+fn changes_after_a_rename_or_a_drop_compile_after_it_for_mysql() {
+    assert_eq!(
+        sql(&mysql().schema().alter("users", reused_names)),
+        [
+            "alter table `users` drop primary key",
+            "alter table `users` add `id` bigint unsigned not null auto_increment primary key",
+            "alter table `users` rename column `name` to `full_name`",
+            "alter table `users` add `name` varchar(255) null",
+            "alter table `users` drop index `users_email_unique`",
+            "alter table `users` modify `email` varchar(100) not null",
+            "alter table `users` add `rank` int not null",
+            "alter table `users` add unique `users_email_unique`(`email`)",
+            "alter table `users` add index `users_rank_index`(`rank`)",
         ]
     );
 }
@@ -1694,4 +1746,69 @@ async fn column_values_round_trip_on_postgres() -> laravel::Result<()> {
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
 async fn column_values_round_trip_on_mysql() -> laravel::Result<()> {
     column_values_round_trip(connect(&crate::support::mysql_or_mariadb_url().await?)).await
+}
+
+#[tokio::test]
+async fn alter_changes_a_column_after_renaming_it() -> laravel::Result<()> {
+    let db = sqlite();
+    db.schema()
+        .create("products", |table| {
+            table.id();
+            table.integer("price");
+            table.integer("new_price").nullable();
+        })
+        .await?;
+
+    db.schema()
+        .alter("products", |table| {
+            table.drop_column("price");
+            table.rename_column("new_price", "price");
+            table.integer("price").change();
+        })
+        .await?;
+
+    let columns = db.schema().columns("products").await?;
+    let price = columns.iter().find(|column| column.name == "price").unwrap();
+    assert!(!price.nullable, "{price:#?}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_rebuilds_a_table_after_renames_and_drops() -> laravel::Result<()> {
+    let db = sqlite();
+    db.schema()
+        .create("shops", |table| {
+            table.id();
+        })
+        .await?;
+    db.schema()
+        .create("products", |table| {
+            table.uuid("key").primary();
+            table.big_integer("shop");
+            table.integer("votes");
+            table.check("products_votes_check", col("votes").ge(0));
+        })
+        .await?;
+
+    db.schema()
+        .alter("products", |table| {
+            table.drop_primary();
+            table.drop_column("key");
+            table.id();
+            table.rename_column("shop", "shop_id");
+            table.foreign("shop_id").references("shops", "id");
+            // SQLite drops the check first, in a rebuild, so the column can go...
+            table.drop_column("votes");
+            table.drop_check("products_votes_check");
+        })
+        .await?;
+
+    let columns = db.schema().columns("products").await?;
+    let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
+    assert_eq!(names, ["shop_id", "id"]);
+    assert!(columns[1].auto_increment);
+    assert_eq!(db.schema().foreign_keys("products").await?[0].columns, ["shop_id"]);
+
+    Ok(())
 }

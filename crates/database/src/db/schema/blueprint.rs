@@ -90,8 +90,23 @@ impl Blueprint {
         self
     }
 
+    /// Split the blueprint at one of its commands. The returned one has the changes that the closure
+    /// made from there on, and the table's options.
+    pub(crate) fn split_off(&mut self, command: usize) -> Self {
+        let column = self.columns.partition_point(|column| column.commands_before < command);
+
+        Self {
+            table: self.table.clone(),
+            columns: self.columns.split_off(column),
+            commands: self.commands.split_off(command),
+            options: std::mem::take(&mut self.options),
+            time_precision: self.time_precision,
+        }
+    }
+
     fn column(&mut self, name: impl Into<String>, kind: Type) -> &mut ColumnDefinition {
-        self.columns.push_mut(ColumnDefinition::new(name.into(), kind))
+        self.columns
+            .push_mut(ColumnDefinition::new(name.into(), kind, self.commands.len()))
     }
 
     fn integer_column(&mut self, name: impl Into<String>, size: IntegerSize) -> &mut ColumnDefinition {
@@ -787,6 +802,8 @@ pub struct ColumnDefinition {
     pub(crate) foreign: Option<ForeignKeyDefinition>,
     /// A modifier that doesn't apply to the column's type, reported when the change runs.
     pub(crate) misuse: Option<String>,
+    /// How many commands the closure made before the column.
+    pub(crate) commands_before: usize,
 }
 
 /// What a column holds when an insert doesn't set it, or the expression that computes it. A column
@@ -806,7 +823,7 @@ pub(crate) enum Position {
 }
 
 impl ColumnDefinition {
-    const fn new(name: String, kind: Type) -> Self {
+    const fn new(name: String, kind: Type, commands_before: usize) -> Self {
         Self {
             name,
             kind,
@@ -826,6 +843,7 @@ impl ColumnDefinition {
             indexes: Vec::new(),
             foreign: None,
             misuse: None,
+            commands_before,
         }
     }
 

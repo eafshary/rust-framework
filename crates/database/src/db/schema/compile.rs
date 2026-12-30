@@ -33,7 +33,11 @@ pub(crate) fn plan(driver: Driver, operation: &Operation) -> Result<Vec<Step>> {
     };
     match operation {
         Operation::Create(blueprint) => ddl.create(blueprint)?,
-        Operation::Alter(blueprint) => ddl.alter(blueprint)?,
+        Operation::Alter(blueprint) => {
+            for blueprint in in_order(driver, blueprint.clone()) {
+                ddl.alter(&blueprint.with_column_constraints())?;
+            }
+        }
         Operation::Drop { table, if_exists } => {
             let sql = format!(
                 "drop table {}{}",
@@ -1094,6 +1098,30 @@ const fn is_auto_increment(column: &ColumnDefinition) -> bool {
     )
 }
 
+/// Split a blueprint so that its changes run in the order the closure made them. `alter` runs the
+/// columns before the commands, so what the closure adds or changes after a rename or a drop goes in
+/// the next blueprint.
+fn in_order(driver: Driver, mut blueprint: Blueprint) -> Vec<Blueprint> {
+    let mut splits = Vec::new();
+    let mut removed = false;
+    for index in 0..=blueprint.commands.len() {
+        let command = blueprint.commands.get(index);
+        let mut columns = blueprint.columns.iter();
+        if removed && (command.is_some_and(creates) || columns.any(|column| column.commands_before == index)) {
+            splits.push(index);
+            removed = false;
+        }
+        // SQLite drops keys and checks in the same rebuild that adds and changes columns...
+        removed |= command.is_some_and(|command| !creates(command) && !(driver == Driver::Sqlite && rebuilds(command)));
+    }
+
+    let mut blueprints: Vec<_> = splits.iter().rev().map(|index| blueprint.split_off(*index)).collect();
+    blueprints.push(blueprint);
+    blueprints.reverse();
+
+    blueprints
+}
+
 /// The primary key's columns, in order.
 fn primary_key(blueprint: &Blueprint) -> Vec<String> {
     blueprint
@@ -1136,12 +1164,12 @@ fn rebuilds(command: &Command) -> bool {
 }
 
 /// Whether SQLite's `add column` takes the column when the table has rows: it fills them with a
-/// constant default, and computes only virtual columns.
+/// constant default, computes only virtual columns, and can't add a primary key.
 fn adds_in_place(column: &ColumnDefinition) -> bool {
     match &column.value {
         Some(ColumnValue::Default(expr)) => expr.is_value(),
         Some(ColumnValue::CurrentTimestamp | ColumnValue::Stored(_)) => false,
-        Some(ColumnValue::Virtual(_)) | None => true,
+        Some(ColumnValue::Virtual(_)) | None => !is_auto_increment(column),
     }
 }
 

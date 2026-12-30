@@ -142,6 +142,9 @@ impl<'a> Schema<'a> {
     /// Change a table by adding, changing, renaming, or dropping its columns, indexes, and
     /// constraints.
     ///
+    /// The changes run in the order that `define` makes them, so a column may take the name of one
+    /// that was renamed or dropped before it.
+    ///
     /// SQLite can't change columns, primary keys, foreign keys, or checks in place, and can't add
     /// a column that needs a computed value. For those changes, `alter` rebuilds the table on
     /// SQLite, keeping its rows and indexes.
@@ -170,7 +173,7 @@ impl<'a> Schema<'a> {
     pub fn alter(self, table: impl Into<String>, define: impl FnOnce(&mut Blueprint)) -> Change<'a> {
         let mut blueprint = Blueprint::new(TableName::parse(&table.into()), self.on.time_precision());
         define(&mut blueprint);
-        self.change(Operation::Alter(blueprint.with_column_constraints()))
+        self.change(Operation::Alter(blueprint))
     }
 
     /// Drop a table. Awaiting the change fails if the table doesn't exist.

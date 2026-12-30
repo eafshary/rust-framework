@@ -94,6 +94,8 @@ tx.schema()
     .await?;
 ```
 
+The changes run in the order you make them, so after you rename or drop a column, you may define a new one with the same name.
+
 SQLite cannot perform some alterations in place, such as changing a column type or adding a foreign key. For those operations, Laravel rebuilds the table automatically while preserving its rows and indexes.
 
 <a name="renaming-and-dropping-tables"></a>
